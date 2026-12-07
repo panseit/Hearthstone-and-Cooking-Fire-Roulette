@@ -108,6 +108,13 @@ local RECHECK_DELAY, RECHECK_TRIES = 5, 6
 -- so the next update request clears it instead of waiting forever.
 local STUCK_AFTER = 10
 local ITEM_LOAD_TIMEOUT = 5 -- seconds to wait for every item's data before starting with the ones that arrived
+-- The game can refuse some item requests, so ask again for missing items after these delays, then every
+-- ITEM_RETRY_EVERY seconds, ITEM_RETRY_LIMIT times in all (each loading screen starts over).
+local ITEM_RETRY_DELAYS = { 5, 10, 20, 40 }
+local ITEM_RETRY_EVERY, ITEM_RETRY_LIMIT = 60, 30
+local MACRO_LOAD_TIMEOUT = 60 -- seconds to wait for the game's macro list before creating a missing macro anyway
+local MAX_ACCOUNT = (Constants and Constants.MacroConsts and Constants.MacroConsts.MAX_ACCOUNT_MACROS)
+	or MAX_ACCOUNT_MACROS or 120 -- account macro slots; character macros are numbered after them
 local ROW_HEIGHT = 26
 local ICON_SIZE, ICON_GAP = 32, 4
 -- Stops for the two gradient words of the addon's name, the same as in the .toc title.
@@ -129,6 +136,8 @@ local itemInfo = {} -- [itemID] = { name = , icon = }
 local itemModes = {} -- [itemID] = the macro it belongs to, for every item the game knows
 local itemsWanted, itemsHave = 0, 0
 local itemsLoaded = false -- true once every item arrived or ITEM_LOAD_TIMEOUT passed
+local itemRetries, itemRetryScheduled = 0, false
+local macrosLoaded = false -- true once the game sent UPDATE_MACROS (or MACRO_LOAD_TIMEOUT passed)
 -- False until SETTLE_DELAY after each loading screen, when the game can still report empty bags, no spells and no
 -- toys. Every pause ends on its own timer; settleCount tells the latest timer from older ones.
 local worldReady, settleCount = false, 0
@@ -443,11 +452,34 @@ end
 ------------------------------------------------------------------------------------------------------------------------
 -- Macros
 ------------------------------------------------------------------------------------------------------------------------
+-- Every macro with this name: account-wide ones first, then the character's, which are numbered after the account
+-- slots. An earlier login could have made a second copy before the game had loaded the macro list.
+local function FindMacros(name)
+	local found = {}
+	local numAccount, numCharacter = GetNumMacros()
+	for i = 1, numAccount do
+		if GetMacroInfo(i) == name then
+			found[#found + 1] = i
+		end
+	end
+	for i = MAX_ACCOUNT + 1, MAX_ACCOUNT + numCharacter do
+		if GetMacroInfo(i) == name then
+			found[#found + 1] = i
+		end
+	end
+	return found
+end
+
 local function WriteMacro(mode, icon, body)
 	local name = mode.db.macroName
-	local index = GetMacroIndexByName(name)
-	if index == 0 then
-		if GetNumMacros() >= (MAX_ACCOUNT_MACROS or 120) then
+	local indexes = FindMacros(name)
+	if #indexes == 0 then
+		-- Until the game has loaded the macro list, the macro may exist but not be loaded yet, and creating it now
+		-- would leave a duplicate.
+		if not macrosLoaded then
+			return
+		end
+		if GetNumMacros() >= MAX_ACCOUNT then
 			if not mode.warnedMacrosFull then
 				mode.warnedMacrosFull = true
 				Print(L.MACROS_FULL:format(name))
@@ -459,9 +491,12 @@ local function WriteMacro(mode, icon, body)
 		return
 	end
 
-	local _, currentIcon, currentBody = GetMacroInfo(index)
-	if currentIcon ~= icon or currentBody ~= body then
-		EditMacro(index, nil, icon, body)
+	-- Keep every copy the same, so whichever one is on the action bar changes.
+	for _, index in ipairs(indexes) do
+		local _, currentIcon, currentBody = GetMacroInfo(index)
+		if currentIcon ~= icon or currentBody ~= body then
+			EditMacro(index, nil, icon, body)
+		end
 	end
 end
 
@@ -581,6 +616,20 @@ local function RequestMissingItems()
 	end
 end
 
+-- Keeps asking for missing items on a timer, quickly at first, until they all arrive or the retries run out.
+local function RetryMissingItems()
+	if itemRetryScheduled or itemsHave == itemsWanted or itemRetries >= ITEM_RETRY_LIMIT then
+		return
+	end
+	itemRetryScheduled = true
+	itemRetries = itemRetries + 1
+	C_Timer.After(ITEM_RETRY_DELAYS[itemRetries] or ITEM_RETRY_EVERY, function()
+		itemRetryScheduled = false
+		RequestMissingItems()
+		RetryMissingItems()
+	end)
+end
+
 local function LoadItems()
 	-- Count them all first, so items that are already cached and arrive at once can't finish the count early.
 	for _, mode in ipairs(MODES) do
@@ -601,6 +650,7 @@ local function LoadItems()
 		if not itemsLoaded then
 			itemsLoaded = true
 			RequestMissingItems()
+			RetryMissingItems()
 			RequestAllUpdates()
 		end
 	end)
@@ -652,9 +702,9 @@ local function CreatePage(mode, parent)
 		if InCombatLockdown() then
 			return ShowNameError(L.NAME_IN_COMBAT)
 		end
-		local ours = GetMacroIndexByName(db.macroName)
-		local existing = GetMacroIndexByName(name)
-		if existing ~= 0 and existing ~= ours then
+		local oldName = db.macroName
+		local copies = #FindMacros(oldName)
+		if #FindMacros(name) > 0 then
 			return ShowNameError(L.NAME_TAKEN)
 		end
 		-- The other tab's macro may not exist yet, so compare with its saved name too.
@@ -665,8 +715,15 @@ local function CreatePage(mode, parent)
 		end
 
 		db.macroName = name
-		if ours ~= 0 then
-			EditMacro(ours, name)
+		if copies > 0 then
+			-- Renaming can re-sort the macro list, so look the copies up again for each one.
+			for _ = 1, copies do
+				local index = FindMacros(oldName)[1]
+				if not index then
+					break
+				end
+				EditMacro(index, name)
+			end
 			Print(L.MACRO_RENAMED:format(name))
 		else
 			RequestUpdate(mode)
@@ -937,6 +994,7 @@ eventFrame:RegisterEvent("PLAYER_ENTERING_WORLD")
 eventFrame:RegisterEvent("LOADING_SCREEN_DISABLED")
 eventFrame:RegisterEvent("TOYS_UPDATED")
 eventFrame:RegisterEvent("BAG_UPDATE_DELAYED")
+eventFrame:RegisterEvent("UPDATE_MACROS")
 eventFrame:RegisterUnitEvent("UNIT_SPELLCAST_SUCCEEDED", "player")
 eventFrame:RegisterUnitEvent("UNIT_SPELLCAST_INTERRUPTED", "player")
 eventFrame:SetScript("OnEvent", function(self, event, ...)
@@ -955,6 +1013,13 @@ eventFrame:SetScript("OnEvent", function(self, event, ...)
 		end
 		CreateOptionsPanel()
 		LoadItems()
+		-- If the game never says the macro list has loaded, create missing macros after a while anyway.
+		C_Timer.After(MACRO_LOAD_TIMEOUT, function()
+			if not macrosLoaded then
+				macrosLoaded = true
+				RequestAllUpdates()
+			end
+		end)
 	elseif event == "PLAYER_ENTERING_WORLD" or event == "LOADING_SCREEN_DISABLED" then
 		-- After logging in, reloading or any loading screen (a hearthstone, a portal), give bags, spells and the toy
 		-- collection a moment to arrive before trusting them. The pause always ends on this timer, whatever order
@@ -968,6 +1033,8 @@ eventFrame:SetScript("OnEvent", function(self, event, ...)
 				worldReady = true
 				if itemsLoaded then
 					RequestMissingItems()
+					itemRetries = 0
+					RetryMissingItems()
 				end
 				RequestAllUpdates()
 			end
@@ -980,6 +1047,12 @@ eventFrame:SetScript("OnEvent", function(self, event, ...)
 	elseif event == "BAG_UPDATE_DELAYED" then
 		-- The Hearthstone item may have entered or left your bags.
 		RequestUpdate(hearthstones)
+	elseif event == "UPDATE_MACROS" then
+		-- The first one after logging in means the macro list has loaded; later ones follow macro edits.
+		if not macrosLoaded then
+			macrosLoaded = true
+			RequestAllUpdates()
+		end
 	elseif event == "UNIT_SPELLCAST_SUCCEEDED" or event == "UNIT_SPELLCAST_INTERRUPTED" then
 		local _, _, spellID = ...
 		if issecretvalue and issecretvalue(spellID) then
@@ -1036,11 +1109,11 @@ local function PrintStatus()
 		items = L.STATUS_ITEMS_WAITING:format(itemsHave, itemsWanted)
 	end
 	local ready = worldReady and L.YES or L.STATUS_PAUSED:format(pausedAt and now - pausedAt or 0)
-	print(L.STATUS_GENERAL:format(items, ready, YesNo(InCombatLockdown())))
+	print(L.STATUS_GENERAL:format(items, YesNo(macrosLoaded), ready, YesNo(InCombatLockdown())))
 	for _, mode in ipairs(MODES) do
 		local name = mode.db.macroName
 		local pending = mode.updateQueued and L.STATUS_PENDING:format(now - mode.queuedAt) or L.NO
-		print(L.STATUS_MACRO:format(name, YesNo(GetMacroIndexByName(name) ~= 0),
+		print(L.STATUS_MACRO:format(name, #FindMacros(name),
 			mode.current and mode:RowName(mode.current) or L.NONE, pending, YesNo(mode.forceQueued), Ago(mode.updatedAt)))
 	end
 	if not lastCast then
