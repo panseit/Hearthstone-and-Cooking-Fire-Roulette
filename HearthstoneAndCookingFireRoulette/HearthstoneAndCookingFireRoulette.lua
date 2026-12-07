@@ -580,13 +580,18 @@ end
 ------------------------------------------------------------------------------------------------------------------------
 -- Item data
 ------------------------------------------------------------------------------------------------------------------------
--- When an item arrives, it joins its macro's choices; once all have arrived (or ITEM_LOAD_TIMEOUT passed), the
--- macros start updating.
-local function ItemArrived(mode, key, item)
+-- Takes an item's name, icon and spell once the game has its data, and returns whether it had it. The item then
+-- joins its macro's choices; once all have arrived (or ITEM_LOAD_TIMEOUT passed), the macros start updating.
+local function TakeItem(key)
 	if itemInfo[key] then
-		return -- a retry and the first request can both come back
+		return true
 	end
-	itemInfo[key] = { name = item:GetItemName(), icon = item:GetItemIcon() }
+	local name = C_Item.IsItemDataCachedByID(key) and C_Item.GetItemNameByID(key)
+	if not name then
+		return false
+	end
+	local mode = itemModes[key]
+	itemInfo[key] = { name = name, icon = C_Item.GetItemIconByID(key) }
 	local _, spellID = GetItemSpell(key)
 	if spellID then
 		mode.spellToKey[spellID] = key
@@ -598,20 +603,16 @@ local function ItemArrived(mode, key, item)
 		itemsLoaded = true
 		RequestAllUpdates()
 	end
+	return true
 end
 
-local function RequestItem(mode, key)
-	local item = Item:CreateFromItemID(key)
-	item:ContinueOnItemLoad(function()
-		ItemArrived(mode, key, item)
-	end)
-end
-
--- The game silently drops the request for an item it fails to load, so ask again for any still missing.
+-- Takes the items the game already has and asks it for the rest; each answer comes as ITEM_DATA_LOAD_RESULT.
+-- This asks the game directly rather than through Item:ContinueOnItemLoad: while one of its requests goes
+-- unanswered, that never asks again, so an item it lost at login stayed missing for the whole session.
 local function RequestMissingItems()
-	for key, mode in pairs(itemModes) do
-		if not itemInfo[key] then
-			RequestItem(mode, key)
+	for key in pairs(itemModes) do
+		if not TakeItem(key) then
+			C_Item.RequestLoadItemDataByID(key)
 		end
 	end
 end
@@ -641,9 +642,7 @@ local function LoadItems()
 			end
 		end
 	end
-	for key, mode in pairs(itemModes) do
-		RequestItem(mode, key)
-	end
+	RequestMissingItems()
 
 	-- Don't let one item that never arrives keep both macros waiting: start with the ones that did.
 	C_Timer.After(ITEM_LOAD_TIMEOUT, function()
@@ -995,6 +994,7 @@ eventFrame:RegisterEvent("LOADING_SCREEN_DISABLED")
 eventFrame:RegisterEvent("TOYS_UPDATED")
 eventFrame:RegisterEvent("BAG_UPDATE_DELAYED")
 eventFrame:RegisterEvent("UPDATE_MACROS")
+eventFrame:RegisterEvent("ITEM_DATA_LOAD_RESULT")
 eventFrame:RegisterUnitEvent("UNIT_SPELLCAST_SUCCEEDED", "player")
 eventFrame:RegisterUnitEvent("UNIT_SPELLCAST_INTERRUPTED", "player")
 eventFrame:SetScript("OnEvent", function(self, event, ...)
@@ -1047,6 +1047,12 @@ eventFrame:SetScript("OnEvent", function(self, event, ...)
 	elseif event == "BAG_UPDATE_DELAYED" then
 		-- The Hearthstone item may have entered or left your bags.
 		RequestUpdate(hearthstones)
+	elseif event == "ITEM_DATA_LOAD_RESULT" then
+		-- The game's answer to a request for an item's data, ours or anyone else's.
+		local itemID, success = ...
+		if success and itemModes[itemID] then
+			TakeItem(itemID)
+		end
 	elseif event == "UPDATE_MACROS" then
 		-- The first one after logging in means the macro list has loaded; later ones follow macro edits.
 		if not macrosLoaded then
